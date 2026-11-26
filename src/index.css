@@ -1,0 +1,54 @@
+:root {
+  color-scheme: dark;
+  --bg: #12141a;
+  --bg-elevated: #1a1d27;
+  --bg-hover: #242836;
+  --border: #2e3344;
+  --text: #eef0f6;
+  --text-muted: #9aa3b8;
+  --accent: #3d8bfd;
+  --accent-soft: rgba(61, 139, 253, 0.18);
+  --success: #3ecf8e;
+  --danger: #ff6b7a;
+  --radius: 10px;
+  --font: "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  font-family: var(--font);
+  background: var(--bg);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #3a4054;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
