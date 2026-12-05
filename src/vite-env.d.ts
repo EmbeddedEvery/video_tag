@@ -24,6 +24,7 @@ interface SegmentData {
   start: number
   end: number
   tag: string | null
+  confidence?: number
 }
 
 interface SegmentExportRecord {
@@ -55,6 +56,31 @@ interface SaveScreenshotResult {
   path?: string
 }
 
+interface AnalyzeProgress {
+  current?: number
+  total?: number
+  time?: number
+  label?: string | null
+  conf?: number
+}
+
+interface AnalyzeSettings {
+  modelPath: string | null
+  pythonPath: string
+  intervalSec: number
+  minConf: number
+  prefetchNextEnabled: boolean
+  scriptPath: string
+}
+
+interface AnalyzeResult {
+  ok: boolean
+  error?: string
+  segments?: SegmentData[]
+  classNames?: string[]
+  duration?: number
+}
+
 interface WindowApi {
   selectFolder: () => Promise<string | null>
   selectExportFolder: () => Promise<string | null>
@@ -68,6 +94,7 @@ interface WindowApi {
   toFileUrl: (filePath: string) => Promise<string>
   trashVideo: (filePath: string) => Promise<TrashResult>
   loadSegments: (videoPath: string) => Promise<SegmentData[]>
+  isCollected: (videoPath: string) => Promise<boolean>
   saveSegments: (
     videoPath: string,
     segments: SegmentData[],
@@ -79,6 +106,37 @@ interface WindowApi {
     base64: string
     tagSubfolder?: string | null
   }) => Promise<SaveScreenshotResult>
+  undoExportScreenshots: (videoPath: string) => Promise<{
+    ok: boolean
+    error?: string
+    deleted?: number
+    missing?: number
+    exportFolder?: string
+  }>
+  clearUnexportedModelLabels: (folderPath: string) => Promise<{
+    ok: boolean
+    error?: string
+    cleared: number
+    skipped: number
+  }>
+  getModelPath: () => Promise<string | null>
+  selectModel: () => Promise<string | null>
+  getAnalyzeSettings: () => Promise<AnalyzeSettings>
+  setAnalyzeSettings: (partial: {
+    intervalSec?: number
+    minConf?: number
+    pythonPath?: string | null
+    prefetchNextEnabled?: boolean
+  }) => Promise<AnalyzeSettings>
+  analyzeVideo: (payload: {
+    videoPath: string
+    modelPath?: string | null
+    intervalSec?: number
+    minConf?: number
+    device?: string | null
+  }) => Promise<AnalyzeResult>
+  cancelAnalyzeVideo: () => Promise<{ ok: boolean }>
+  onAnalyzeProgress: (handler: (progress: AnalyzeProgress) => void) => () => void
 }
 
 interface Window {

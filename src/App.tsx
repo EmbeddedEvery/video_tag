@@ -14,6 +14,13 @@ export default function App() {
   const [busy, setBusy] = useState(false)
   const [filter, setFilter] = useState('')
   const [managingTags, setManagingTags] = useState(false)
+  const [prefetchTarget, setPrefetchTarget] = useState<string | null>(null)
+  /**
+   * 仅「打开文件夹 / 启动加载」时已采集的路径会进折叠区。
+   * 本会话新导出的仍留在主列表，避免跳转/播放被折叠打乱。
+   */
+  const [foldedPaths, setFoldedPaths] = useState<Set<string>>(() => new Set())
+  const [collectedExpanded, setCollectedExpanded] = useState(false)
   const selectedItemRef = useRef<HTMLLIElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
 
@@ -31,6 +38,27 @@ export default function App() {
         v.tags.some((t) => t.toLowerCase().includes(q)),
     )
   }, [videos, filter])
+
+  /** 主列表：未进折叠快照的（含本会话刚导出的） */
+  const mainVideos = useMemo(
+    () => filteredVideos.filter((v) => !foldedPaths.has(v.path)),
+    [filteredVideos, foldedPaths],
+  )
+  /** 折叠区：打开文件夹时就已经采集的 */
+  const foldedVideos = useMemo(
+    () => filteredVideos.filter((v) => foldedPaths.has(v.path)),
+    [filteredVideos, foldedPaths],
+  )
+
+  // 仅当点选折叠区内的项时展开
+  useEffect(() => {
+    if (selectedPath && foldedPaths.has(selectedPath)) {
+      setCollectedExpanded(true)
+    }
+  }, [selectedPath, foldedPaths])
+
+  /** 预分析顺序 = 主列表顺序（与侧栏一致） */
+  const playlistOrdered = useMemo(() => mainVideos, [mainVideos])
 
   useEffect(() => {
     void (async () => {
@@ -74,7 +102,11 @@ export default function App() {
       await window.api.setLastFolder(folderPath)
       setFolder(folderPath)
       setVideos(list)
-      setSelectedPath(list[0]?.path ?? null)
+      // 启动/打开时：当时已采集的进折叠；本会话之后新导出的不进
+      setFoldedPaths(new Set(list.filter((v) => v.collected).map((v) => v.path)))
+      const firstMain = list.find((v) => !v.collected) ?? list[0]
+      setSelectedPath(firstMain?.path ?? null)
+      setCollectedExpanded(false)
       setStatus(`已加载 ${list.length} 个视频`)
     } catch (error) {
       setStatus(error instanceof Error ? error.message : '打开文件夹失败')
@@ -173,7 +205,7 @@ export default function App() {
 
     setBusy(true)
     try {
-      const index = filteredVideos.findIndex((v) => v.path === selected.path)
+      const index = mainVideos.findIndex((v) => v.path === selected.path)
       const result = await window.api.trashVideo(selected.path)
       if (!result.ok) {
         setStatus(result.error ?? '移到废纸篓失败')
@@ -182,11 +214,18 @@ export default function App() {
 
       const nextVideos = videos.filter((v) => v.path !== selected.path)
       setVideos(nextVideos)
+      setFoldedPaths((prev) => {
+        if (!prev.has(selected.path)) return prev
+        const next = new Set(prev)
+        next.delete(selected.path)
+        return next
+      })
 
-      const nextFiltered = filteredVideos.filter((v) => v.path !== selected.path)
+      const nextMain = mainVideos.filter((v) => v.path !== selected.path)
       const nextSelected =
-        nextFiltered[index]?.path ??
-        nextFiltered[index - 1]?.path ??
+        nextMain[index]?.path ??
+        nextMain[index - 1]?.path ??
+        nextMain[0]?.path ??
         nextVideos[0]?.path ??
         null
       setSelectedPath(nextSelected)
@@ -230,7 +269,12 @@ export default function App() {
         <aside className="sidebar">
           <div className="sidebar-head">
             <h2>视频列表</h2>
-            <span>{filteredVideos.length}</span>
+            <span>
+              {mainVideos.length}
+              {foldedVideos.length > 0
+                ? ` · 折叠已采集 ${foldedVideos.length}`
+                : ''}
+            </span>
           </div>
           <input
             className="search"
@@ -239,7 +283,7 @@ export default function App() {
             onChange={(e) => setFilter(e.target.value)}
           />
           <ul className="video-list">
-            {filteredVideos.map((video) => (
+            {mainVideos.map((video) => (
               <li
                 key={video.path}
                 ref={video.path === selectedPath ? selectedItemRef : null}
@@ -257,10 +301,13 @@ export default function App() {
                     className={
                       video.collected ? 'video-name collected' : 'video-name'
                     }
-                    title={video.collected ? '已采集导出过截图' : undefined}
+                    title={video.collected ? '本会话已导出（重启后会进折叠）' : undefined}
                   >
                     {video.name}
                   </span>
+                  {prefetchTarget === video.path && (
+                    <span className="video-prefetch-badge">预分析中</span>
+                  )}
                   {video.collected && (
                     <span className="video-collected-badge">已采集</span>
                   )}
@@ -272,8 +319,64 @@ export default function App() {
                 </button>
               </li>
             ))}
-            {filteredVideos.length === 0 && (
+            {mainVideos.length === 0 && foldedVideos.length === 0 && (
               <li className="empty">暂无视频文件</li>
+            )}
+            {mainVideos.length === 0 && foldedVideos.length > 0 && (
+              <li className="empty">主列表已处理完（折叠区仍有历史已采集）</li>
+            )}
+            {foldedVideos.length > 0 && (
+              <li className="collected-fold">
+                <button
+                  type="button"
+                  className="collected-fold-toggle"
+                  onClick={() => setCollectedExpanded((v) => !v)}
+                  aria-expanded={collectedExpanded}
+                >
+                  <span className="collected-fold-chevron">
+                    {collectedExpanded ? '▾' : '▸'}
+                  </span>
+                  已采集（折叠）
+                  <span className="collected-fold-count">
+                    {foldedVideos.length}
+                  </span>
+                </button>
+                {collectedExpanded && (
+                  <ul className="collected-fold-list">
+                    {foldedVideos.map((video) => (
+                      <li
+                        key={video.path}
+                        ref={
+                          video.path === selectedPath ? selectedItemRef : null
+                        }
+                      >
+                        <button
+                          type="button"
+                          className={
+                            video.path === selectedPath
+                              ? 'video-item active'
+                              : 'video-item'
+                          }
+                          onClick={() => setSelectedPath(video.path)}
+                        >
+                          <span
+                            className="video-name collected"
+                            title="已采集导出过截图"
+                          >
+                            {video.name}
+                          </span>
+                          <span className="video-collected-badge">已采集</span>
+                          {video.tags.length > 0 && (
+                            <span className="video-tags">
+                              {video.tags.map((t) => `[${t}]`).join('')}
+                            </span>
+                          )}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </li>
             )}
           </ul>
         </aside>
@@ -283,7 +386,7 @@ export default function App() {
             <div className="player-wrap">
               {mediaUrl && selected ? (
                 <video
-                  key={mediaUrl}
+                  key={selected.path}
                   ref={videoRef}
                   src={mediaUrl}
                   controls
@@ -337,17 +440,44 @@ export default function App() {
               videoPath={selectedPath}
               mediaUrl={mediaUrl}
               videoRef={videoRef}
+              playlist={playlistOrdered}
+              folderPath={folder}
               presetTags={presetTags}
               busy={busy}
               onBusy={setBusy}
               onStatus={setStatus}
               onPresetTagsChange={setPresetTags}
+              onPrefetchTargetChange={setPrefetchTarget}
+              onListRefresh={() => void refreshList(selectedPath ?? undefined)}
+              collected={Boolean(selected?.collected)}
               onCollected={(videoPath) => {
+                // 本会话导出：留在主列表（不进折叠），跳到主列表里的下一项并滚上去
+                const idx = mainVideos.findIndex((v) => v.path === videoPath)
+                const nextMain =
+                  (idx >= 0 ? mainVideos[idx + 1] : undefined) ?? null
+
                 setVideos((prev) =>
                   prev.map((v) =>
                     v.path === videoPath ? { ...v, collected: true } : v,
                   ),
                 )
+                if (nextMain) {
+                  setSelectedPath(nextMain.path)
+                }
+              }}
+              onUncollected={(videoPath) => {
+                setVideos((prev) =>
+                  prev.map((v) =>
+                    v.path === videoPath ? { ...v, collected: false } : v,
+                  ),
+                )
+                // 若曾在折叠快照里，撤销导出后拉回主列表
+                setFoldedPaths((prev) => {
+                  if (!prev.has(videoPath)) return prev
+                  const next = new Set(prev)
+                  next.delete(videoPath)
+                  return next
+                })
               }}
             />
 

@@ -8,13 +8,14 @@ import {
   useRef,
   useState,
 } from 'react'
-import type { ExportSampleMode, Segment } from './types'
+import type { ExportSampleMode, Segment, VideoFile } from './types'
 import {
   buildCapturePoints,
   captureFrame,
   clamp,
   createSegmentId,
   formatTime,
+  formatExportStamp,
   formatTimeForFilename,
   sanitizeFilenamePart,
   seekVideo,
@@ -24,13 +25,27 @@ type Props = {
   videoPath: string | null
   mediaUrl: string | null
   videoRef: RefObject<HTMLVideoElement | null>
+  playlist: VideoFile[]
+  /** 当前打开的文件夹，用于批量清除未导出模型标注 */
+  folderPath?: string | null
   presetTags: string[]
   busy: boolean
   onBusy: (busy: boolean) => void
   onStatus: (msg: string) => void
   onPresetTagsChange: (tags: string[]) => void
-  /** 导出截图成功后标记该视频为已采集 */
   onCollected?: (videoPath: string) => void
+  onUncollected?: (videoPath: string) => void
+  /** 当前视频是否已导出过截图 */
+  collected?: boolean
+  /** 当前后台预分析目标，供列表显示 */
+  onPrefetchTargetChange?: (path: string | null) => void
+  /** 清除未导出模型标注后刷新列表 / 当前片段 */
+  onListRefresh?: () => void
+}
+
+type ResizeDrag = {
+  id: string
+  edge: 'start' | 'end'
 }
 
 const SEGMENT_COLORS = [
@@ -44,45 +59,297 @@ const SEGMENT_COLORS = [
   '#84cc16',
 ]
 
+const MIN_SEG_DUR = 0.05
+
 export default function SegmentPanel({
   videoPath,
   mediaUrl,
   videoRef,
+  playlist,
+  folderPath = null,
   presetTags,
   busy,
   onBusy,
   onStatus,
   onPresetTagsChange,
   onCollected,
+  onUncollected,
+  collected = false,
+  onPrefetchTargetChange,
+  onListRefresh,
 }: Props) {
   const [segments, setSegments] = useState<Segment[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [checkedIds, setCheckedIds] = useState<string[]>([])
   const [markIn, setMarkIn] = useState<number | null>(null)
+  const lastClickedIndexRef = useRef<number | null>(null)
   const [duration, setDuration] = useState(0)
   const [currentTime, setCurrentTime] = useState(0)
   const [sampleMode, setSampleMode] = useState<ExportSampleMode>('interval')
   const [intervalSec, setIntervalSec] = useState(1)
   const [byTagFolder, setByTagFolder] = useState(true)
   const [exportFolder, setExportFolder] = useState<string | null>(null)
+  const [modelPath, setModelPath] = useState<string | null>(null)
+  const [analyzeInterval, setAnalyzeInterval] = useState(1)
+  const [analyzeMinConf, setAnalyzeMinConf] = useState(0.35)
+  const [analyzing, setAnalyzing] = useState(false)
+  const [analyzeProgress, setAnalyzeProgress] = useState<{
+    current: number
+    total: number
+    label?: string | null
+  } | null>(null)
+  const [prefetchInfo, setPrefetchInfo] = useState<{
+    path: string
+    name: string
+    current: number
+    total: number
+  } | null>(null)
+
   const timelineRef = useRef<HTMLDivElement | null>(null)
-  const dragging = useRef(false)
+  const seeking = useRef(false)
+  const resizing = useRef<ResizeDrag | null>(null)
+  const durationRef = useRef(0)
+  const segmentsRef = useRef<Segment[]>([])
+  const manualAnalyzingRef = useRef(false)
+  const prefetchGenRef = useRef(0)
+  const videoPathRef = useRef<string | null>(videoPath)
+
+  useEffect(() => {
+    durationRef.current = duration
+  }, [duration])
+
+  useEffect(() => {
+    segmentsRef.current = segments
+    setCheckedIds((prev) => {
+      if (prev.length === 0) return prev
+      const alive = new Set(segments.map((s) => s.id))
+      const next = prev.filter((id) => alive.has(id))
+      return next.length === prev.length ? prev : next
+    })
+  }, [segments])
+
+  useEffect(() => {
+    videoPathRef.current = videoPath
+  }, [videoPath])
 
   const selected = useMemo(
     () => segments.find((s) => s.id === selectedId) ?? null,
     [segments, selectedId],
   )
 
+  const checkedSet = useMemo(() => new Set(checkedIds), [checkedIds])
+
+  const targetIds = useMemo(() => {
+    if (checkedIds.length > 0) return checkedIds
+    return selectedId ? [selectedId] : []
+  }, [checkedIds, selectedId])
+
   const taggedCount = useMemo(
     () => segments.filter((s) => s.tag).length,
     [segments],
   )
 
-  // 切换视频时加载片段
+  useEffect(() => {
+    void (async () => {
+      const settings = await window.api.getAnalyzeSettings()
+      setModelPath(settings.modelPath)
+      setAnalyzeInterval(settings.intervalSec)
+      setAnalyzeMinConf(settings.minConf)
+    })()
+  }, [])
+
+  /** 当前后台预分析任务（仅导出时触发、且只分析列表紧挨着的下一支） */
+  const jobRef = useRef<{ path: string; gen: number } | null>(null)
+
+  /** 只取列表里「紧挨着的下一支」；已采集/已有片段则不分析，也不再往下找 */
+  const findImmediateNextForPrefetch = useCallback(
+    async (fromPath: string | null): Promise<VideoFile | null> => {
+      if (!fromPath || playlist.length === 0) return null
+      const idx = playlist.findIndex((v) => v.path === fromPath)
+      if (idx < 0 || idx + 1 >= playlist.length) return null
+      const v = playlist[idx + 1]
+      if (v.collected || (await window.api.isCollected(v.path))) return null
+      const segs = await window.api.loadSegments(v.path)
+      if (segs.length > 0) return null
+      return v
+    },
+    [playlist],
+  )
+
+  const startPrefetchJob = useCallback(
+    async (target: VideoFile, weights: string) => {
+      if (manualAnalyzingRef.current) return
+      if (jobRef.current?.path === target.path) return
+      if (target.collected || (await window.api.isCollected(target.path))) {
+        onStatus(`已采集，跳过预分析：${target.name}`)
+        return
+      }
+
+      if (jobRef.current) {
+        await window.api.cancelAnalyzeVideo()
+        jobRef.current = null
+      }
+
+      const gen = ++prefetchGenRef.current
+      jobRef.current = { path: target.path, gen }
+      onPrefetchTargetChange?.(target.path)
+      setPrefetchInfo({
+        path: target.path,
+        name: target.name,
+        current: 0,
+        total: 0,
+      })
+
+      const unsub = window.api.onAnalyzeProgress((p) => {
+        if (jobRef.current?.gen !== gen) return
+        setPrefetchInfo({
+          path: target.path,
+          name: target.name,
+          current: p.current ?? 0,
+          total: p.total ?? 0,
+        })
+        if (videoPathRef.current === target.path) {
+          setAnalyzing(true)
+          setAnalyzeProgress({
+            current: p.current ?? 0,
+            total: p.total ?? 0,
+            label: p.label,
+          })
+        }
+      })
+
+      try {
+        const result = await window.api.analyzeVideo({
+          videoPath: target.path,
+          modelPath: weights,
+          intervalSec: analyzeInterval,
+          minConf: analyzeMinConf,
+        })
+        if (jobRef.current?.gen !== gen) return
+        if (!result.ok || !result.segments) {
+          if (!manualAnalyzingRef.current) {
+            const msg = result.error ?? `预分析失败：${target.name}`
+            // 已采集跳过不刷成失败感
+            if (!msg.includes('已导出采集')) {
+              onStatus(msg)
+            }
+          }
+          return
+        }
+
+        // 分析过程中若已被导出采集，不再写回旁路
+        if (await window.api.isCollected(target.path)) {
+          onStatus(`已采集，丢弃预分析结果：${target.name}`)
+          return
+        }
+
+        const next = result.segments
+          .map((s) => ({
+            id: s.id || createSegmentId(),
+            start: s.start,
+            end: s.end,
+            tag: s.tag,
+            confidence: s.confidence,
+          }))
+          .sort((a, b) => a.start - b.start || a.end - b.end)
+
+        await window.api.saveSegments(target.path, next)
+        if (result.classNames?.length) {
+          const tags = await window.api.getTags()
+          onPresetTagsChange(tags)
+        }
+        if (videoPathRef.current === target.path) {
+          setSegments(next)
+          setSelectedId(next[0]?.id ?? null)
+          setAnalyzing(false)
+          setAnalyzeProgress(null)
+          onBusy(false)
+        }
+        onStatus(`预分析完成：${target.name}（${next.length} 段）`)
+        onListRefresh?.()
+      } catch (error) {
+        if (jobRef.current?.gen === gen && !manualAnalyzingRef.current) {
+          onStatus(
+            error instanceof Error
+              ? error.message
+              : `预分析失败：${target.name}`,
+          )
+        }
+      } finally {
+        unsub()
+        if (jobRef.current?.gen === gen) {
+          jobRef.current = null
+          setPrefetchInfo(null)
+          onPrefetchTargetChange?.(null)
+          if (videoPathRef.current === target.path) {
+            setAnalyzing(false)
+            setAnalyzeProgress(null)
+          }
+        }
+        // 故意不连环预分析更多视频：只提前一支
+      }
+    },
+    [
+      analyzeInterval,
+      analyzeMinConf,
+      onBusy,
+      onListRefresh,
+      onPrefetchTargetChange,
+      onPresetTagsChange,
+      onStatus,
+    ],
+  )
+
+  const prefetchKickRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    prefetchKickRef.current = () => {
+      if (!modelPath || manualAnalyzingRef.current) return
+      const current = videoPathRef.current
+      if (!current) return
+
+      // 正在预分析当前片：只同步 UI
+      if (jobRef.current?.path === current) {
+        onPrefetchTargetChange?.(current)
+        setAnalyzing(true)
+        return
+      }
+
+      void (async () => {
+        const target = await findImmediateNextForPrefetch(current)
+        if (!target || !modelPath) {
+          if (!jobRef.current) {
+            onPrefetchTargetChange?.(null)
+            setPrefetchInfo(null)
+          }
+          return
+        }
+        if (jobRef.current?.path === target.path) {
+          onPrefetchTargetChange?.(target.path)
+          return
+        }
+        await startPrefetchJob(target, modelPath)
+      })()
+    }
+  })
+
+  // 切到正在预分析的片子时，接过进度显示
+  useEffect(() => {
+    if (!videoPath || !jobRef.current) return
+    if (jobRef.current.path === videoPath) {
+      setAnalyzing(true)
+      onPrefetchTargetChange?.(videoPath)
+    }
+  }, [videoPath, onPrefetchTargetChange])
+
   useEffect(() => {
     setMarkIn(null)
     setSelectedId(null)
+    setCheckedIds([])
+    lastClickedIndexRef.current = null
     setCurrentTime(0)
     setDuration(0)
+    setAnalyzeProgress(null)
 
     if (!videoPath) {
       setSegments([])
@@ -102,7 +369,6 @@ export default function SegmentPanel({
     }
   }, [videoPath])
 
-  // 监听 video 时间与时长（mediaUrl 变化后 video 节点会重建）
   useEffect(() => {
     const video = videoRef.current
     if (!video || !mediaUrl) return
@@ -180,36 +446,90 @@ export default function SegmentPanel({
   }, [videoRef, markIn, updateSegments, onStatus])
 
   const removeSelected = useCallback(() => {
-    if (!selectedId) {
-      onStatus('请先选择一个片段')
+    const ids = checkedIds.length > 0 ? checkedIds : selectedId ? [selectedId] : []
+    if (ids.length === 0) {
+      onStatus('请先选择或勾选片段')
       return
     }
-    updateSegments((prev) => prev.filter((s) => s.id !== selectedId))
-    setSelectedId(null)
-    onStatus('已删除片段')
-  }, [selectedId, updateSegments, onStatus])
+    const idSet = new Set(ids)
+    updateSegments((prev) => prev.filter((s) => !idSet.has(s.id)))
+    setSelectedId((cur) => (cur && idSet.has(cur) ? null : cur))
+    setCheckedIds([])
+    onStatus(ids.length > 1 ? `已删除 ${ids.length} 个片段` : '已删除片段')
+  }, [checkedIds, selectedId, updateSegments, onStatus])
 
   const assignTag = useCallback(
     (tag: string) => {
-      if (!selectedId) {
-        onStatus('请先选择一个片段再打标签')
+      const ids =
+        checkedIds.length > 0 ? checkedIds : selectedId ? [selectedId] : []
+      if (ids.length === 0) {
+        onStatus('请先选择或勾选片段再打标签')
         return
       }
+      const idSet = new Set(ids)
       updateSegments((prev) =>
-        prev.map((s) => (s.id === selectedId ? { ...s, tag } : s)),
+        prev.map((s) => (idSet.has(s.id) ? { ...s, tag } : s)),
       )
-      onStatus(`片段已标记为 [${tag}]`)
+      onStatus(
+        ids.length > 1
+          ? `已为 ${ids.length} 个片段标记 [${tag}]`
+          : `片段已标记为 [${tag}]`,
+      )
     },
-    [selectedId, updateSegments, onStatus],
+    [checkedIds, selectedId, updateSegments, onStatus],
   )
 
   const clearSegmentTag = useCallback(() => {
-    if (!selectedId) return
+    const ids =
+      checkedIds.length > 0 ? checkedIds : selectedId ? [selectedId] : []
+    if (ids.length === 0) return
+    const idSet = new Set(ids)
     updateSegments((prev) =>
-      prev.map((s) => (s.id === selectedId ? { ...s, tag: null } : s)),
+      prev.map((s) => (idSet.has(s.id) ? { ...s, tag: null } : s)),
     )
-    onStatus('已清除片段标签')
-  }, [selectedId, updateSegments, onStatus])
+    onStatus(
+      ids.length > 1 ? `已清除 ${ids.length} 个片段标签` : '已清除片段标签',
+    )
+  }, [checkedIds, selectedId, updateSegments, onStatus])
+
+  const clearAllTags = useCallback(() => {
+    if (segments.length === 0) {
+      onStatus('当前没有片段')
+      return
+    }
+    const hasTag = segments.some((s) => s.tag)
+    if (!hasTag) {
+      onStatus('当前片段均无标签')
+      return
+    }
+    const ok = window.confirm('清空当前视频所有片段的标签？（不删除片段）')
+    if (!ok) return
+    updateSegments((prev) => prev.map((s) => ({ ...s, tag: null })))
+    onStatus('已清空全部片段标签')
+  }, [segments, updateSegments, onStatus])
+
+  const toggleCheck = useCallback((id: string, index: number, shiftKey: boolean) => {
+    setCheckedIds((prev) => {
+      if (shiftKey && lastClickedIndexRef.current !== null) {
+        const from = Math.min(lastClickedIndexRef.current, index)
+        const to = Math.max(lastClickedIndexRef.current, index)
+        const rangeIds = segmentsRef.current.slice(from, to + 1).map((s) => s.id)
+        return [...new Set([...prev, ...rangeIds])]
+      }
+      if (prev.includes(id)) return prev.filter((x) => x !== id)
+      return [...prev, id]
+    })
+    lastClickedIndexRef.current = index
+  }, [])
+
+  const selectAllSegments = useCallback(() => {
+    setCheckedIds(segments.map((s) => s.id))
+  }, [segments])
+
+  const clearChecked = useCallback(() => {
+    setCheckedIds([])
+    lastClickedIndexRef.current = null
+  }, [])
 
   const seekTo = useCallback(
     (time: number) => {
@@ -220,27 +540,55 @@ export default function SegmentPanel({
     [videoRef, duration],
   )
 
-  const seekFromClientX = (clientX: number) => {
+  const timeFromClientX = (clientX: number) => {
     const el = timelineRef.current
-    if (!el || duration <= 0) return
+    const dur = durationRef.current
+    if (!el || dur <= 0) return 0
     const rect = el.getBoundingClientRect()
     const ratio = clamp((clientX - rect.left) / rect.width, 0, 1)
-    seekTo(ratio * duration)
+    return ratio * dur
+  }
+
+  const applyResize = (clientX: number) => {
+    const drag = resizing.current
+    if (!drag) return
+    const t = timeFromClientX(clientX)
+    const dur = durationRef.current
+    updateSegments((prev) =>
+      prev.map((s) => {
+        if (s.id !== drag.id) return s
+        if (drag.edge === 'start') {
+          const start = clamp(t, 0, s.end - MIN_SEG_DUR)
+          return { ...s, start }
+        }
+        const end = clamp(t, s.start + MIN_SEG_DUR, dur || s.end)
+        return { ...s, end }
+      }),
+    )
   }
 
   const handleTimelinePointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    dragging.current = true
+    if (resizing.current) return
+    seeking.current = true
     e.currentTarget.setPointerCapture(e.pointerId)
-    seekFromClientX(e.clientX)
+    seekTo(timeFromClientX(e.clientX))
   }
 
   const handleTimelinePointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    if (!dragging.current) return
-    seekFromClientX(e.clientX)
+    if (resizing.current) {
+      applyResize(e.clientX)
+      return
+    }
+    if (!seeking.current) return
+    seekTo(timeFromClientX(e.clientX))
   }
 
   const handleTimelinePointerUp = (e: PointerEvent<HTMLDivElement>) => {
-    dragging.current = false
+    seeking.current = false
+    if (resizing.current) {
+      resizing.current = null
+      onStatus('已调整片段边界')
+    }
     try {
       e.currentTarget.releasePointerCapture(e.pointerId)
     } catch {
@@ -248,7 +596,18 @@ export default function SegmentPanel({
     }
   }
 
-  // 快捷键
+  const beginResize = (
+    e: PointerEvent<HTMLSpanElement>,
+    id: string,
+    edge: 'start' | 'end',
+  ) => {
+    e.preventDefault()
+    e.stopPropagation()
+    resizing.current = { id, edge }
+    setSelectedId(id)
+    timelineRef.current?.setPointerCapture(e.pointerId)
+  }
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
@@ -309,11 +668,203 @@ export default function SegmentPanel({
     seekTo,
   ])
 
+  async function pickModel() {
+    const path = await window.api.selectModel()
+    if (path) {
+      setModelPath(path)
+      onStatus(`已导入模型：${path}`)
+    }
+  }
+
+  async function runAutoAnalyze() {
+    if (!videoPath) {
+      onStatus('请先选择视频')
+      return
+    }
+    if (collected || (await window.api.isCollected(videoPath))) {
+      onStatus('该视频已导出采集过，不再分析')
+      return
+    }
+    let weights = modelPath
+    if (!weights) {
+      weights = await window.api.selectModel()
+      if (!weights) return
+      setModelPath(weights)
+    }
+
+    if (segmentsRef.current.length > 0) {
+      const ok = window.confirm('当前视频已有片段，自动分析将覆盖它们。继续？')
+      if (!ok) return
+    }
+
+    // 手动分析优先：打断预分析
+    manualAnalyzingRef.current = true
+    if (jobRef.current) {
+      jobRef.current = null
+      setPrefetchInfo(null)
+      onPrefetchTargetChange?.(null)
+    }
+
+    videoRef.current?.pause()
+    setAnalyzing(true)
+    onBusy(true)
+    setAnalyzeProgress({ current: 0, total: 0 })
+    onStatus('正在自动分析…')
+
+    const unsub = window.api.onAnalyzeProgress((p) => {
+      setAnalyzeProgress({
+        current: p.current ?? 0,
+        total: p.total ?? 0,
+        label: p.label,
+      })
+      if (p.total) {
+        onStatus(
+          `分析中 ${p.current}/${p.total}` +
+            (p.label ? ` → [${p.label}]` : '') +
+            (typeof p.conf === 'number' ? ` ${Math.round(p.conf * 100)}%` : ''),
+        )
+      }
+    })
+
+    try {
+      await window.api.setAnalyzeSettings({
+        intervalSec: analyzeInterval,
+        minConf: analyzeMinConf,
+      })
+      const result = await window.api.analyzeVideo({
+        videoPath,
+        modelPath: weights,
+        intervalSec: analyzeInterval,
+        minConf: analyzeMinConf,
+      })
+      if (!result.ok || !result.segments) {
+        onStatus(result.error ?? '自动分析失败')
+        return
+      }
+
+      const next = result.segments
+        .map((s) => ({
+          id: s.id || createSegmentId(),
+          start: s.start,
+          end: s.end,
+          tag: s.tag,
+          confidence: s.confidence,
+        }))
+        .sort((a, b) => a.start - b.start || a.end - b.end)
+
+      setSegments(next)
+      await window.api.saveSegments(videoPath, next)
+      setSelectedId(next[0]?.id ?? null)
+
+      const tags = await window.api.getTags()
+      onPresetTagsChange(tags)
+
+      onStatus(`自动分析完成：${next.length} 段（可拖拽首尾调整，再改标签）`)
+    } catch (error) {
+      onStatus(error instanceof Error ? error.message : '自动分析失败')
+    } finally {
+      unsub()
+      manualAnalyzingRef.current = false
+      setAnalyzing(false)
+      setAnalyzeProgress(null)
+      onBusy(false)
+    }
+  }
+
+  async function cancelAnalyze() {
+    await window.api.cancelAnalyzeVideo()
+    manualAnalyzingRef.current = false
+    jobRef.current = null
+    setPrefetchInfo(null)
+    onPrefetchTargetChange?.(null)
+    setAnalyzing(false)
+    setAnalyzeProgress(null)
+    onBusy(false)
+    onStatus('已取消分析')
+  }
+
   async function pickExportFolder() {
     const folder = await window.api.selectExportFolder()
     if (folder) {
       setExportFolder(folder)
       onStatus(`导出目录：${folder}`)
+    }
+  }
+
+  async function undoExport() {
+    if (!videoPath) {
+      onStatus('请先选择视频')
+      return
+    }
+    const ok = window.confirm(
+      '将删除该视频上次导出记录中的截图文件，并取消「已采集」标记。片段标注会保留。继续？',
+    )
+    if (!ok) return
+
+    onBusy(true)
+    try {
+      const result = await window.api.undoExportScreenshots(videoPath)
+      if (!result.ok) {
+        onStatus(result.error ?? '撤销导出失败')
+        return
+      }
+      onUncollected?.(videoPath)
+      const missingNote =
+        result.missing && result.missing > 0
+          ? `，${result.missing} 个文件已不存在`
+          : ''
+      onStatus(
+        `已撤销导出：删除 ${result.deleted ?? 0} 张截图${missingNote}`,
+      )
+    } catch (error) {
+      onStatus(error instanceof Error ? error.message : '撤销导出失败')
+    } finally {
+      onBusy(false)
+    }
+  }
+
+  /** 导出当前片时：只预分析列表紧挨着的下一支（有模型才动） */
+  function kickPrefetchNextOnly() {
+    if (!modelPath || manualAnalyzingRef.current) return
+    queueMicrotask(() => prefetchKickRef.current?.())
+  }
+
+  async function clearUnexportedModelLabels() {
+    if (!folderPath) {
+      onStatus('请先打开文件夹')
+      return
+    }
+    const ok = window.confirm(
+      '清除所有「未导出截图」视频的自动识别片段标注？\n已采集（已导出）视频不动；清除后可再用新模型重新分析。',
+    )
+    if (!ok) return
+    onBusy(true)
+    try {
+      const result = await window.api.clearUnexportedModelLabels(folderPath)
+      if (!result.ok) {
+        onStatus(result.error ?? '清除失败')
+        return
+      }
+      // 当前片若被清掉，刷新本地片段
+      if (videoPath) {
+        const segs = await window.api.loadSegments(videoPath)
+        setSegments(
+          segs.map((s) => ({
+            id: s.id,
+            start: s.start,
+            end: s.end,
+            tag: s.tag,
+            confidence: s.confidence,
+          })),
+        )
+        setSelectedId(segs[0]?.id ?? null)
+      }
+      onListRefresh?.()
+      onStatus(`已清除 ${result.cleared} 个未导出视频的自动标注（跳过 ${result.skipped}）`)
+    } catch (error) {
+      onStatus(error instanceof Error ? error.message : '清除失败')
+    } finally {
+      onBusy(false)
     }
   }
 
@@ -341,8 +892,12 @@ export default function SegmentPanel({
     }
 
     const video = videoRef.current
-    const wasPlaying = !video.paused
     video.pause()
+
+    // 导出当前这一支时，只提前分析列表里下面最近一支未导出视频（不批量导出/不连环）
+    if (modelPath) {
+      kickPrefetchNextOnly()
+    }
 
     onBusy(true)
     const screenshots: Array<{
@@ -357,11 +912,11 @@ export default function SegmentPanel({
         const p = points[i]
         onStatus(`截图中 ${i + 1}/${points.length}：[${p.tag}] @ ${formatTime(p.time)}`)
         await seekVideo(video, p.time)
-        // 给解码一点时间
         await new Promise((r) => setTimeout(r, 40))
         const base64 = captureFrame(video)
         const safeTag = sanitizeFilenamePart(p.tag)
-        const name = `${safeTag}-${formatTimeForFilename(p.time)}.jpg`
+        // 片内时间 + 导出墙钟，避免不同视频/重复导出互相覆盖
+        const name = `${safeTag}-${formatTimeForFilename(p.time)}-${formatExportStamp()}.jpg`
         const result = await window.api.saveScreenshot({
           folder,
           filename: name,
@@ -381,7 +936,6 @@ export default function SegmentPanel({
         })
       }
 
-      // 导出完成后，把详细段 JSON（含截图清单）写到视频同路径旁路文件
       const savedJson = await window.api.saveSegments(videoPath, segments, {
         exportedAt: new Date().toISOString(),
         exportFolder: folder,
@@ -399,7 +953,7 @@ export default function SegmentPanel({
       onStatus(error instanceof Error ? error.message : '导出失败')
     } finally {
       onBusy(false)
-      if (wasPlaying) void video.play()
+      // 导出后会切到下一支未采集，不在旧 video 上 resume
     }
   }
 
@@ -424,6 +978,7 @@ export default function SegmentPanel({
 
   const playheadPct = duration > 0 ? (currentTime / duration) * 100 : 0
   const markInPct = markIn !== null && duration > 0 ? (markIn / duration) * 100 : null
+  const modelName = modelPath ? modelPath.split(/[/\\]/).pop() : null
 
   return (
     <div className="segment-panel">
@@ -431,18 +986,18 @@ export default function SegmentPanel({
         <div>
           <h3>片段分割 / 标注</h3>
           <span>
-            I 入点 · O 出点（自动添加片段）· ←/→ 微调 · Space 播放 · 共{' '}
+            I/O 手动切段 · 拖拽段首尾改跨度 · 点标签改名 · 或导入模型自动分析 · 共{' '}
             {segments.length} 段（已打标 {taggedCount}）
           </span>
         </div>
         <div className="segment-head-actions">
-          <button type="button" className="btn" disabled={!videoPath} onClick={handleMarkIn}>
+          <button type="button" className="btn" disabled={!videoPath || analyzing} onClick={handleMarkIn}>
             入点 I
           </button>
           <button
             type="button"
             className="btn primary"
-            disabled={!videoPath}
+            disabled={!videoPath || analyzing}
             onClick={handleMarkOut}
           >
             出点 O
@@ -450,12 +1005,99 @@ export default function SegmentPanel({
           <button
             type="button"
             className="btn danger"
-            disabled={!selectedId}
+            disabled={targetIds.length === 0 || analyzing}
             onClick={removeSelected}
           >
-            删除片段
+            {checkedIds.length > 1 ? `删除勾选(${checkedIds.length})` : '删除片段'}
+          </button>
+          <button
+            type="button"
+            className="btn"
+            disabled={taggedCount === 0 || analyzing}
+            onClick={clearAllTags}
+            title="清空当前视频所有片段标签，不删除片段"
+          >
+            清空全部标签
           </button>
         </div>
+      </div>
+
+      <div className="analyze-bar">
+        <button
+          type="button"
+          className="btn"
+          disabled={analyzing}
+          title={analyzing ? '分析进行中，稍后再换模型' : '选择 YOLO-cls 权重 .pt'}
+          onClick={() => void pickModel()}
+        >
+          导入模型
+        </button>
+        <label className="export-field inline">
+          <span>间隔</span>
+          <input
+            type="number"
+            min={0.2}
+            step={0.2}
+            value={analyzeInterval}
+            disabled={analyzing}
+            onChange={(e) =>
+              setAnalyzeInterval(Math.max(0.2, Number(e.target.value) || 1))
+            }
+          />
+        </label>
+        <label className="export-field inline">
+          <span>置信度</span>
+          <input
+            type="number"
+            min={0}
+            max={1}
+            step={0.05}
+            value={analyzeMinConf}
+            disabled={analyzing}
+            onChange={(e) =>
+              setAnalyzeMinConf(
+                clamp(Number(e.target.value) || 0.35, 0, 1),
+              )
+            }
+          />
+        </label>
+        {!analyzing ? (
+          <button
+            type="button"
+            className="btn primary"
+            disabled={!videoPath || busy || collected}
+            title={collected ? '已采集视频不再分析' : undefined}
+            onClick={() => void runAutoAnalyze()}
+          >
+            分析当前
+          </button>
+        ) : (
+          <button type="button" className="btn danger" onClick={() => void cancelAnalyze()}>
+            取消分析
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn danger"
+          disabled={busy || analyzing || !folderPath}
+          title="清除所有未导出视频的模型自动标注；已采集不动"
+          onClick={() => void clearUnexportedModelLabels()}
+        >
+          清除未导出自动标注
+        </button>
+        <span className="analyze-meta">
+          {modelName ? `模型：${modelName}` : '未导入模型'}
+          {analyzeProgress && analyzeProgress.total > 0
+            ? ` · 当前 ${analyzeProgress.current}/${analyzeProgress.total}`
+            : ''}
+          {prefetchInfo
+            ? ` · 预分析「${prefetchInfo.name}」${
+                prefetchInfo.total > 0
+                  ? ` ${prefetchInfo.current}/${prefetchInfo.total}`
+                  : ''
+              }`
+            : ''}
+        </span>
       </div>
 
       <div className="mark-row">
@@ -465,6 +1107,15 @@ export default function SegmentPanel({
         <span>
           当前：{formatTime(currentTime)} / {formatTime(duration)}
         </span>
+        {selected && (
+          <span>
+            选中：{formatTime(selected.start)} → {formatTime(selected.end)}
+            {selected.tag ? ` [${selected.tag}]` : ''}
+            {typeof selected.confidence === 'number'
+              ? ` · ${Math.round(selected.confidence * 100)}%`
+              : ''}
+          </span>
+        )}
       </div>
 
       <div
@@ -482,9 +1133,10 @@ export default function SegmentPanel({
           const width = ((seg.end - seg.start) / duration) * 100
           const color = SEGMENT_COLORS[idx % SEGMENT_COLORS.length]
           return (
-            <button
+            <div
               key={seg.id}
-              type="button"
+              role="button"
+              tabIndex={0}
               className={
                 seg.id === selectedId ? 'timeline-seg active' : 'timeline-seg'
               }
@@ -493,15 +1145,32 @@ export default function SegmentPanel({
                 width: `${Math.max(width, 0.4)}%`,
                 background: color,
               }}
-              title={`${formatTime(seg.start)} → ${formatTime(seg.end)}${seg.tag ? ` [${seg.tag}]` : ''}`}
+              title={`${formatTime(seg.start)} → ${formatTime(seg.end)}${seg.tag ? ` [${seg.tag}]` : ''}（拖拽两端调整）`}
+              onPointerDown={(e) => {
+                e.stopPropagation()
+              }}
               onClick={(e) => {
                 e.stopPropagation()
                 setSelectedId(seg.id)
                 seekTo(seg.start)
               }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  setSelectedId(seg.id)
+                  seekTo(seg.start)
+                }
+              }}
             >
-              {seg.tag ? `[${seg.tag}]` : ''}
-            </button>
+              <span
+                className="seg-handle start"
+                onPointerDown={(e) => beginResize(e, seg.id, 'start')}
+              />
+              <span className="seg-label">{seg.tag ? `[${seg.tag}]` : ''}</span>
+              <span
+                className="seg-handle end"
+                onPointerDown={(e) => beginResize(e, seg.id, 'end')}
+              />
+            </div>
           )
         })}
         {markInPct !== null && (
@@ -512,64 +1181,143 @@ export default function SegmentPanel({
 
       <div className="segment-body">
         <div className="segment-list-wrap">
-          <div className="segment-list-head">片段列表</div>
+          <div className="segment-list-head">
+            <span>
+              片段列表
+              {checkedIds.length > 0 ? ` · 已勾选 ${checkedIds.length}` : ''}
+            </span>
+            <span className="seg-list-actions">
+              <button
+                type="button"
+                className="linkish"
+                disabled={segments.length === 0}
+                onClick={selectAllSegments}
+              >
+                全选
+              </button>
+              <button
+                type="button"
+                className="linkish"
+                disabled={checkedIds.length === 0}
+                onClick={clearChecked}
+              >
+                取消勾选
+              </button>
+            </span>
+          </div>
           <ul className="segment-list">
-            {segments.map((seg, idx) => (
-              <li key={seg.id}>
-                <button
-                  type="button"
-                  className={
-                    seg.id === selectedId ? 'segment-item active' : 'segment-item'
-                  }
-                  onClick={() => {
-                    setSelectedId(seg.id)
-                    seekTo(seg.start)
-                  }}
-                >
-                  <span
-                    className="seg-dot"
-                    style={{
-                      background: SEGMENT_COLORS[idx % SEGMENT_COLORS.length],
-                    }}
-                  />
-                  <span className="seg-range">
-                    {formatTime(seg.start, false)} → {formatTime(seg.end, false)}
-                  </span>
-                  <span className={seg.tag ? 'seg-tag' : 'seg-tag muted'}>
-                    {seg.tag ? `[${seg.tag}]` : '未打标'}
-                  </span>
-                </button>
-              </li>
-            ))}
+            {segments.map((seg, idx) => {
+              const checked = checkedSet.has(seg.id)
+              return (
+                <li key={seg.id}>
+                  <div
+                    className={
+                      seg.id === selectedId
+                        ? 'segment-item active'
+                        : checked
+                          ? 'segment-item checked'
+                          : 'segment-item'
+                    }
+                  >
+                    <input
+                      type="checkbox"
+                      className="seg-check"
+                      checked={checked}
+                      onChange={() => undefined}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        toggleCheck(seg.id, idx, e.shiftKey)
+                      }}
+                      title="勾选；Shift+点击可连选"
+                    />
+                    <button
+                      type="button"
+                      className="segment-item-main"
+                      onClick={(e) => {
+                        setSelectedId(seg.id)
+                        seekTo(seg.start)
+                        if (e.metaKey || e.ctrlKey) {
+                          toggleCheck(seg.id, idx, false)
+                        }
+                      }}
+                    >
+                      <span
+                        className="seg-dot"
+                        style={{
+                          background:
+                            SEGMENT_COLORS[idx % SEGMENT_COLORS.length],
+                        }}
+                      />
+                      <span className="seg-range">
+                        {formatTime(seg.start, false)} →{' '}
+                        {formatTime(seg.end, false)}
+                      </span>
+                      <span className={seg.tag ? 'seg-tag' : 'seg-tag muted'}>
+                        {seg.tag ? `[${seg.tag}]` : '未打标'}
+                      </span>
+                    </button>
+                  </div>
+                </li>
+              )
+            })}
             {segments.length === 0 && (
-              <li className="empty">按 I 入点、再按 O 出点即可添加片段</li>
+              <li className="empty">自动分析，或按 I / O 手动添加片段</li>
             )}
           </ul>
         </div>
 
         <div className="segment-tag-wrap">
           <div className="segment-list-head">
-            为选中片段打标签
-            {selected && (
+            {checkedIds.length > 0
+              ? `批量标签（${checkedIds.length}）`
+              : '修改选中片段标签'}
+            {targetIds.length > 0 && (
               <button
                 type="button"
                 className="linkish"
-                disabled={!selected.tag}
                 onClick={clearSegmentTag}
               >
-                清除
+                清除标签
               </button>
             )}
           </div>
+          {targetIds.length > 0 && (
+            <label className="export-field">
+              <span>标签</span>
+              <select
+                value={
+                  checkedIds.length > 1
+                    ? ''
+                    : (selected?.tag ?? '')
+                }
+                onChange={(e) => {
+                  const v = e.target.value
+                  if (!v) clearSegmentTag()
+                  else assignTag(v)
+                }}
+              >
+                <option value="">
+                  {checkedIds.length > 1 ? '选择统一标签…' : '未打标'}
+                </option>
+                {presetTags.map((tag) => (
+                  <option key={tag} value={tag}>
+                    {tag}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <div className="tag-grid compact">
             {presetTags.map((tag) => (
               <button
                 key={tag}
                 type="button"
                 className={
-                  selected?.tag === tag ? 'tag-btn active' : 'tag-btn'
+                  checkedIds.length === 0 && selected?.tag === tag
+                    ? 'tag-btn active'
+                    : 'tag-btn'
                 }
-                disabled={!selected}
+                disabled={targetIds.length === 0}
                 onClick={() => assignTag(tag)}
               >
                 [{tag}]
@@ -579,11 +1327,19 @@ export default function SegmentPanel({
           <form className="add-tag compact" onSubmit={(e) => void handleQuickAddTag(e)}>
             <input
               name="segNewTag"
-              placeholder="新标签并赋给当前片段"
+              placeholder={
+                checkedIds.length > 1
+                  ? '新标签并批量赋给勾选片段'
+                  : '新标签并赋给当前片段'
+              }
               maxLength={32}
-              disabled={!selected}
+              disabled={targetIds.length === 0}
             />
-            <button type="submit" className="btn primary" disabled={!selected}>
+            <button
+              type="submit"
+              className="btn primary"
+              disabled={targetIds.length === 0}
+            >
               赋标
             </button>
           </form>
@@ -625,7 +1381,7 @@ export default function SegmentPanel({
             按标签分子目录
           </label>
           <p className="export-hint">
-            文件名：标签-时-分-秒-毫秒.jpg
+            文件名：标签-片内时间-导出日期时间.jpg
             <br />
             导出时同步写入视频旁路 JSON（下次可直接加载）
             {exportFolder ? (
@@ -642,12 +1398,21 @@ export default function SegmentPanel({
             <button
               type="button"
               className="btn primary"
-              disabled={busy || taggedCount === 0}
+              disabled={busy || taggedCount === 0 || analyzing}
               onClick={() => void exportShots()}
             >
               导出截图
             </button>
           </div>
+          <button
+            type="button"
+            className="btn danger undo-export-btn"
+            disabled={busy || analyzing || !collected}
+            title="按旁路 JSON 中的上次导出清单删除截图文件"
+            onClick={() => void undoExport()}
+          >
+            撤销已导出截图
+          </button>
         </div>
       </div>
     </div>

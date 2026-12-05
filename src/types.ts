@@ -11,6 +11,7 @@ export type Segment = {
   start: number
   end: number
   tag: string | null
+  confidence?: number
 }
 
 export type ExportSampleMode = 'middle' | 'interval' | 'triple'
