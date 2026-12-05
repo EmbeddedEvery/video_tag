@@ -1,11 +1,7 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
+import SegmentPanel from './SegmentPanel'
+import type { VideoFile } from './types'
 import './App.css'
-
-type VideoFile = {
-  name: string
-  path: string
-  tags: string[]
-}
 
 export default function App() {
   const [folder, setFolder] = useState<string | null>(null)
@@ -19,6 +15,7 @@ export default function App() {
   const [filter, setFilter] = useState('')
   const [managingTags, setManagingTags] = useState(false)
   const selectedItemRef = useRef<HTMLLIElement | null>(null)
+  const videoRef = useRef<HTMLVideoElement | null>(null)
 
   const selected = useMemo(
     () => videos.find((v) => v.path === selectedPath) ?? null,
@@ -206,7 +203,7 @@ export default function App() {
           <span className="brand-mark" />
           <div>
             <h1>视频标签配置系统</h1>
-            <p>{folder ?? '选择一个文件夹开始浏览并打标'}</p>
+            <p>{folder ?? '选择一个文件夹开始浏览、打标与片段标注'}</p>
           </div>
         </div>
         <div className="top-actions">
@@ -256,7 +253,17 @@ export default function App() {
                   }
                   onClick={() => setSelectedPath(video.path)}
                 >
-                  <span className="video-name">{video.name}</span>
+                  <span
+                    className={
+                      video.collected ? 'video-name collected' : 'video-name'
+                    }
+                    title={video.collected ? '已采集导出过截图' : undefined}
+                  >
+                    {video.name}
+                  </span>
+                  {video.collected && (
+                    <span className="video-collected-badge">已采集</span>
+                  )}
                   {video.tags.length > 0 && (
                     <span className="video-tags">
                       {video.tags.map((t) => `[${t}]`).join('')}
@@ -272,116 +279,141 @@ export default function App() {
         </aside>
 
         <section className="stage">
-          <div className="player-wrap">
-            {mediaUrl && selected ? (
-              <video
-                key={mediaUrl}
-                src={mediaUrl}
-                controls
-                autoPlay
-                preload="auto"
-                playsInline
-              />
-            ) : (
-              <div className="player-placeholder">打开文件夹并选择视频</div>
-            )}
-          </div>
-
-          <div className="meta">
-            <div>
-              <h2>{selected?.name ?? '未选择视频'}</h2>
-              {selected && (
-                <div className="current-tags">
-                  {selected.tags.length === 0 ? (
-                    <span className="muted">尚无标签</span>
-                  ) : (
-                    selected.tags.map((tag) => (
-                      <button
-                        key={tag}
-                        type="button"
-                        className="chip on"
-                        title="点击移除该标签"
-                        disabled={busy}
-                        onClick={() => void removeTag(tag)}
-                      >
-                        [{tag}] ×
-                      </button>
-                    ))
-                  )}
-                </div>
+          <div className="stage-scroll">
+            <div className="player-wrap">
+              {mediaUrl && selected ? (
+                <video
+                  key={mediaUrl}
+                  ref={videoRef}
+                  src={mediaUrl}
+                  controls
+                  autoPlay
+                  preload="auto"
+                  playsInline
+                />
+              ) : (
+                <div className="player-placeholder">打开文件夹并选择视频</div>
               )}
             </div>
-            <div className="meta-actions">
-              <button
-                type="button"
-                className="btn danger"
-                disabled={busy || !selected}
-                onClick={() => void trashSelectedVideo()}
-              >
-                删除视频
-              </button>
-              <p className="status">{status}</p>
-            </div>
-          </div>
 
-          <div className="tag-panel">
-            <div className="tag-panel-head">
-              <div className="tag-panel-title">
-                <h3>预设标签</h3>
-                <span>
-                  {managingTags
-                    ? '管理模式：可删除预设'
-                    : '按使用频率排序，点击打到文件名前'}
-                </span>
-              </div>
-              <button
-                type="button"
-                className={managingTags ? 'btn primary' : 'btn'}
-                onClick={() => setManagingTags((v) => !v)}
-              >
-                {managingTags ? '完成' : '管理'}
-              </button>
-            </div>
-
-            <div className={managingTags ? 'tag-grid managing' : 'tag-grid'}>
-              {presetTags.map((tag) => {
-                const active = selected?.tags.includes(tag)
-                return (
-                  <div key={tag} className="tag-cell">
-                    <button
-                      type="button"
-                      className={active ? 'tag-btn active' : 'tag-btn'}
-                      disabled={busy || !selected || managingTags}
-                      onClick={() => void applyTag(tag)}
-                    >
-                      [{tag}]
-                    </button>
-                    {managingTags && (
-                      <button
-                        type="button"
-                        className="tag-delete"
-                        title="删除预设"
-                        onClick={() => void deletePresetTag(tag)}
-                      >
-                        ×
-                      </button>
+            <div className="meta">
+              <div>
+                <h2>{selected?.name ?? '未选择视频'}</h2>
+                {selected && (
+                  <div className="current-tags">
+                    {selected.tags.length === 0 ? (
+                      <span className="muted">尚无文件名标签</span>
+                    ) : (
+                      selected.tags.map((tag) => (
+                        <button
+                          key={tag}
+                          type="button"
+                          className="chip on"
+                          title="点击移除该标签"
+                          disabled={busy}
+                          onClick={() => void removeTag(tag)}
+                        >
+                          [{tag}] ×
+                        </button>
+                      ))
                     )}
                   </div>
-                )
-              })}
+                )}
+              </div>
+              <div className="meta-actions">
+                <button
+                  type="button"
+                  className="btn danger"
+                  disabled={busy || !selected}
+                  onClick={() => void trashSelectedVideo()}
+                >
+                  删除视频
+                </button>
+                <p className="status">{status}</p>
+              </div>
             </div>
 
-            <form className="add-tag" onSubmit={(e) => void handleAddTag(e)}>
-              <input
-                value={newTag}
-                onChange={(e) => setNewTag(e.target.value)}
-                placeholder="新增标签，例如：阳光"
-                maxLength={32}
-              />
-              <button type="submit" className="btn primary" disabled={!newTag.trim()}>
-                添加并保存
-              </button>
-            </form>
+            <SegmentPanel
+              videoPath={selectedPath}
+              mediaUrl={mediaUrl}
+              videoRef={videoRef}
+              presetTags={presetTags}
+              busy={busy}
+              onBusy={setBusy}
+              onStatus={setStatus}
+              onPresetTagsChange={setPresetTags}
+              onCollected={(videoPath) => {
+                setVideos((prev) =>
+                  prev.map((v) =>
+                    v.path === videoPath ? { ...v, collected: true } : v,
+                  ),
+                )
+              }}
+            />
+
+            <div className="tag-panel">
+              <div className="tag-panel-head">
+                <div className="tag-panel-title">
+                  <h3>文件名预设标签</h3>
+                  <span>
+                    {managingTags
+                      ? '管理模式：可删除预设'
+                      : '点击将 [标签] 加到文件名前（整文件级）'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className={managingTags ? 'btn primary' : 'btn'}
+                  onClick={() => setManagingTags((v) => !v)}
+                >
+                  {managingTags ? '完成' : '管理'}
+                </button>
+              </div>
+
+              <div className={managingTags ? 'tag-grid managing' : 'tag-grid'}>
+                {presetTags.map((tag) => {
+                  const active = selected?.tags.includes(tag)
+                  return (
+                    <div key={tag} className="tag-cell">
+                      <button
+                        type="button"
+                        className={active ? 'tag-btn active' : 'tag-btn'}
+                        disabled={busy || !selected || managingTags}
+                        onClick={() => void applyTag(tag)}
+                      >
+                        [{tag}]
+                      </button>
+                      {managingTags && (
+                        <button
+                          type="button"
+                          className="tag-delete"
+                          title="删除预设"
+                          onClick={() => void deletePresetTag(tag)}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+
+              <form className="add-tag" onSubmit={(e) => void handleAddTag(e)}>
+                <input
+                  value={newTag}
+                  onChange={(e) => setNewTag(e.target.value)}
+                  placeholder="新增标签，例如：阳光"
+                  maxLength={32}
+                />
+                <button
+                  type="submit"
+                  className="btn primary"
+                  disabled={!newTag.trim()}
+                >
+                  添加并保存
+                </button>
+              </form>
+            </div>
           </div>
         </section>
       </main>

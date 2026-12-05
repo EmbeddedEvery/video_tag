@@ -2,7 +2,7 @@
   "name": "video-tagger",
   "version": "1.0.0",
   "private": true,
-  "description": "快速浏览视频并以前缀标签重命名",
+  "description": "视频浏览打标、多段分割标注，并导出 YOLO 训练截图",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev": "vite",

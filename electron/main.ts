@@ -23,12 +23,40 @@ type VideoFile = {
   name: string
   path: string
   tags: string[]
+  /** 已导出过截图（旁路 JSON 含 lastExport） */
+  collected: boolean
 }
 
 type AppConfig = {
   tags: string[]
   tagUsage: Record<string, number>
   lastFolder: string | null
+  lastExportFolder: string | null
+}
+
+type SegmentData = {
+  id: string
+  start: number
+  end: number
+  tag: string | null
+}
+
+type SegmentExportRecord = {
+  segmentId: string
+  tag: string
+  time: number
+  filename: string
+  path: string
+}
+
+type SegmentExportMeta = {
+  exportedAt: string
+  exportFolder: string
+  sampleMode: string
+  intervalSec: number
+  byTagFolder: boolean
+  screenshotCount: number
+  screenshots: SegmentExportRecord[]
 }
 
 protocol.registerSchemesAsPrivileged([
@@ -219,13 +247,46 @@ async function readConfig(): Promise<AppConfig> {
       tagUsage: normalizeTagUsage(tags, parsed.tagUsage),
       lastFolder:
         typeof parsed.lastFolder === 'string' ? parsed.lastFolder : null,
+      lastExportFolder:
+        typeof parsed.lastExportFolder === 'string'
+          ? parsed.lastExportFolder
+          : null,
     }
   } catch {
     return {
       tags: [...DEFAULT_TAGS],
       tagUsage: normalizeTagUsage(DEFAULT_TAGS, {}),
       lastFolder: null,
+      lastExportFolder: null,
     }
+  }
+}
+
+function segmentsSidecarPath(videoPath: string) {
+  return `${videoPath}.segments.json`
+}
+
+function sanitizeFilenamePart(value: string) {
+  return value
+    .trim()
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\s+/g, '_')
+    .slice(0, 64)
+}
+
+async function renameSidecar(oldVideoPath: string, newVideoPath: string) {
+  if (oldVideoPath === newVideoPath) return
+  const oldSide = segmentsSidecarPath(oldVideoPath)
+  const newSide = segmentsSidecarPath(newVideoPath)
+  try {
+    await fs.access(oldSide)
+  } catch {
+    return
+  }
+  try {
+    await fs.rename(oldSide, newSide)
+  } catch {
+    /* ignore sidecar rename errors */
   }
 }
 
@@ -251,10 +312,32 @@ function buildTaggedName(tags: string[], baseName: string) {
   return `${prefix}${baseName}`
 }
 
-function toVideoFile(filePath: string): VideoFile {
+async function isCollected(videoPath: string): Promise<boolean> {
+  try {
+    const raw = await fs.readFile(segmentsSidecarPath(videoPath), 'utf8')
+    const parsed = JSON.parse(raw) as {
+      lastExport?: { screenshotCount?: number; screenshots?: unknown[] }
+    }
+    const le = parsed.lastExport
+    if (!le) return false
+    if (typeof le.screenshotCount === 'number' && le.screenshotCount > 0) {
+      return true
+    }
+    return Array.isArray(le.screenshots) && le.screenshots.length > 0
+  } catch {
+    return false
+  }
+}
+
+async function toVideoFile(filePath: string): Promise<VideoFile> {
   const name = path.basename(filePath)
   const { tags } = parseTags(name)
-  return { name, path: filePath, tags }
+  return {
+    name,
+    path: filePath,
+    tags,
+    collected: await isCollected(filePath),
+  }
 }
 
 function createWindow() {
@@ -302,17 +385,31 @@ ipcMain.handle('select-folder', async () => {
   return result.filePaths[0]
 })
 
+ipcMain.handle('select-export-folder', async () => {
+  const config = await readConfig()
+  const result = await dialog.showOpenDialog({
+    properties: ['openDirectory', 'createDirectory'],
+    defaultPath: config.lastExportFolder ?? undefined,
+  })
+  if (result.canceled || result.filePaths.length === 0) return null
+  const folder = result.filePaths[0]
+  config.lastExportFolder = folder
+  await writeConfig(config)
+  return folder
+})
+
 ipcMain.handle('list-videos', async (_event, folderPath: string) => {
   const entries = await fs.readdir(folderPath, { withFileTypes: true })
-  const videos: VideoFile[] = []
+  const paths: string[] = []
 
   for (const entry of entries) {
     if (!entry.isFile()) continue
     const ext = path.extname(entry.name).toLowerCase()
     if (!VIDEO_EXTS.has(ext)) continue
-    videos.push(toVideoFile(path.join(folderPath, entry.name)))
+    paths.push(path.join(folderPath, entry.name))
   }
 
+  const videos = await Promise.all(paths.map((p) => toVideoFile(p)))
   videos.sort((a, b) =>
     a.name.localeCompare(b.name, 'zh-CN', { numeric: true }),
   )
@@ -332,7 +429,7 @@ ipcMain.handle('apply-tag', async (_event, filePath: string, tag: string) => {
     const { tags, baseName } = parseTags(currentName)
 
     if (tags.includes(cleanTag)) {
-      return { ok: true, file: toVideoFile(filePath) }
+      return { ok: true, file: await toVideoFile(filePath) }
     }
 
     const nextTags = [...tags, cleanTag]
@@ -340,6 +437,7 @@ ipcMain.handle('apply-tag', async (_event, filePath: string, tag: string) => {
     const nextPath = path.join(dir, nextName)
 
     await fs.rename(filePath, nextPath)
+    await renameSidecar(filePath, nextPath)
 
     const config = await readConfig()
     if (!config.tags.includes(cleanTag)) {
@@ -352,7 +450,7 @@ ipcMain.handle('apply-tag', async (_event, filePath: string, tag: string) => {
 
     return {
       ok: true,
-      file: toVideoFile(nextPath),
+      file: await toVideoFile(nextPath),
       tags: config.tags,
     }
   } catch (error) {
@@ -371,11 +469,12 @@ ipcMain.handle('remove-tag', async (_event, filePath: string, tag: string) => {
     const nextPath = path.join(dir, nextName)
 
     if (nextPath === filePath) {
-      return { ok: true, file: toVideoFile(filePath) }
+      return { ok: true, file: await toVideoFile(filePath) }
     }
 
     await fs.rename(filePath, nextPath)
-    return { ok: true, file: toVideoFile(nextPath) }
+    await renameSidecar(filePath, nextPath)
+    return { ok: true, file: await toVideoFile(nextPath) }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return { ok: false, error: message }
@@ -428,9 +527,125 @@ ipcMain.handle('trash-video', async (_event, filePath: string) => {
   try {
     await fs.access(filePath)
     await shell.trashItem(filePath)
+    const sidecar = segmentsSidecarPath(filePath)
+    try {
+      await fs.access(sidecar)
+      await shell.trashItem(sidecar)
+    } catch {
+      /* no sidecar */
+    }
     return { ok: true as const }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return { ok: false as const, error: message }
   }
 })
+
+ipcMain.handle(
+  'load-segments',
+  async (_event, videoPath: string): Promise<SegmentData[]> => {
+    try {
+      const raw = await fs.readFile(segmentsSidecarPath(videoPath), 'utf8')
+      const parsed = JSON.parse(raw) as { segments?: unknown }
+      if (!Array.isArray(parsed.segments)) return []
+      return parsed.segments
+        .filter((s): s is SegmentData => {
+          if (!s || typeof s !== 'object') return false
+          const seg = s as Partial<SegmentData>
+          return (
+            typeof seg.id === 'string' &&
+            typeof seg.start === 'number' &&
+            typeof seg.end === 'number' &&
+            (seg.tag === null || typeof seg.tag === 'string')
+          )
+        })
+        .map((s) => ({
+          id: s.id,
+          start: s.start,
+          end: s.end,
+          tag: s.tag,
+        }))
+    } catch {
+      return []
+    }
+  },
+)
+
+ipcMain.handle(
+  'save-segments',
+  async (
+    _event,
+    videoPath: string,
+    segments: SegmentData[],
+    exportMeta?: SegmentExportMeta | null,
+  ) => {
+    const cleaned = segments
+      .filter(
+        (s) =>
+          s &&
+          typeof s.id === 'string' &&
+          typeof s.start === 'number' &&
+          typeof s.end === 'number' &&
+          s.end > s.start,
+      )
+      .map((s) => ({
+        id: s.id,
+        start: s.start,
+        end: s.end,
+        tag: typeof s.tag === 'string' && s.tag.trim() ? s.tag.trim() : null,
+      }))
+
+    const sidecar = segmentsSidecarPath(videoPath)
+    let previousExport: SegmentExportMeta | null = null
+    try {
+      const raw = await fs.readFile(sidecar, 'utf8')
+      const parsed = JSON.parse(raw) as { lastExport?: SegmentExportMeta }
+      if (parsed.lastExport && typeof parsed.lastExport === 'object') {
+        previousExport = parsed.lastExport
+      }
+    } catch {
+      /* no previous sidecar */
+    }
+
+    const payload = {
+      videoPath,
+      videoName: path.basename(videoPath),
+      updatedAt: new Date().toISOString(),
+      segments: cleaned,
+      lastExport: exportMeta ?? previousExport,
+    }
+    await fs.writeFile(sidecar, JSON.stringify(payload, null, 2), 'utf8')
+    return { segments: cleaned, path: sidecar }
+  },
+)
+
+ipcMain.handle(
+  'save-screenshot',
+  async (
+    _event,
+    payload: {
+      folder: string
+      filename: string
+      base64: string
+      tagSubfolder?: string | null
+    },
+  ) => {
+    try {
+      const safeName = path.basename(payload.filename)
+      if (!safeName.toLowerCase().endsWith('.jpg')) {
+        return { ok: false as const, error: '仅支持 jpg' }
+      }
+      let dir = payload.folder
+      if (payload.tagSubfolder) {
+        dir = path.join(dir, sanitizeFilenamePart(payload.tagSubfolder))
+      }
+      await fs.mkdir(dir, { recursive: true })
+      const outPath = path.join(dir, safeName)
+      await fs.writeFile(outPath, Buffer.from(payload.base64, 'base64'))
+      return { ok: true as const, path: outPath }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return { ok: false as const, error: message }
+    }
+  },
+)
